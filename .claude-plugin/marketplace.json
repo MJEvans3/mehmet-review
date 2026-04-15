@@ -1,0 +1,14 @@
+{
+  "name": "mehmet-review",
+  "owner": {
+    "name": "Mehmet Evans",
+    "url": "https://github.com/MJEvans3"
+  },
+  "plugins": [
+    {
+      "name": "mehmet-review",
+      "source": "./",
+      "description": "Pre-PR and periodic review commands: /full-review (8-agent), /deep-review (codebase audit), /pattern-check (reuse/convention review with learned-pattern memory), /audit, /deps-check, /ship, /pr. Degrades gracefully on Claude Code web (cloud)."
+    }
+  ]
+}
