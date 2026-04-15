@@ -8,6 +8,19 @@ argument-hint: "[PR #number] [--security-only] [--quick] [--no-verify]"
 
 Run a multi-stage review of all uncommitted or branch changes, producing a verified summary.
 
+## Execution contract (read before running)
+
+This command has four mandatory stages that execute in order:
+
+1. **Stage 1** — Security-focused diff review (differential-review)
+2. **Stage 2** — 8-agent parallel batch (pr-review-toolkit + security-reviewer + pattern-check)
+3. **Stage 3** — **Fresh-context deep verification** ← **THIS IS NON-OPTIONAL** unless `--quick` / `--no-verify` was passed OR zero Critical/Important findings exist
+4. **Stage 4** — Unified summary + fix plan
+
+**You MUST reach Stage 3 before synthesizing.** Do not skip it because "findings look solid," "time is running low," or "agents agreed." Every skipped verification pass ships false positives to the user. The Stage 3 agent is expected to take 5–15 minutes, consume 60k–150k tokens, and make 20–60 tool calls. Those are floors — treat lower numbers as a signal you cut corners.
+
+If you find yourself about to write the Stage 4 summary without having launched Stage 3, STOP and launch it first.
+
 ## Step 0: Detect Environment (MANDATORY — run this FIRST before anything else)
 
 Read `~/.claude/cache/env-detect.json` (created automatically at session start by the env-detect hook):
@@ -75,41 +88,112 @@ When briefing each agent, include this calibration instruction in the prompt:
 > - If you are unsure whether something is a real issue, say so explicitly rather than inflating the severity.
 > - An empty report is a valid outcome. Do not manufacture findings to justify your existence.
 
-## Stage 3: Verification (fresh-context deep check)
+## Stage 3: Verification (fresh-context deep check) — **MANDATORY**
 
-**Skip this stage if `--quick` or `--no-verify` was passed.**
+**This stage is NOT optional.** Skipping this stage produces a report where ~30-50% of the Critical/Important findings are false positives. The ONLY permitted skip paths are:
+- `--quick` or `--no-verify` was explicitly passed on the command line
+- Zero Critical/Important findings exist after Stages 1+2 (in which case, state "Verification skipped: 0 Critical/Important findings" in the report)
 
-After Stages 1+2 complete, collect all findings rated Critical or Important. Pattern-check REUSE and CONVENTION findings should also be included for verification (they often make concrete claims like "X already exists at file:line" that benefit from a fresh-context check). If there are zero such findings, skip to Stage 4.
+Do NOT skip for any of these reasons — all of them are rationalizations:
+- "The findings look solid" — every review says this; verify anyway
+- "Time is running low" — the time was budgeted for this stage
+- "The user is waiting" — they're waiting for a correct report, not a fast one
+- "Multiple agents agreed" — multiple agents can be wrong together; verify anyway
+- "I already read the code" — fresh-context reading is different from reading through an agent's framing
 
-Launch a **single fresh-context verification agent** (general-purpose Agent, NOT one of the review agents) with this prompt structure:
+After Stages 1+2 complete, collect all findings rated Critical or Important. Pattern-check REUSE and CONVENTION findings should also be included for verification (they make concrete claims like "X already exists at file:line" that benefit from a fresh-context check).
 
-> You are a senior code verification agent. Your job is to deeply verify review findings against the actual codebase. Do NOT trust the review agents' conclusions — verify everything by reading the actual code.
+### Effort expectations
+
+This stage is **the single most expensive stage of /full-review** by design.
+
+- **Wall-clock budget:** 5–15 minutes depending on finding count. Completing in under 3 minutes with 5+ findings = shallow work; restart with deeper reading.
+- **Token budget:** expect 60k–150k tokens. Low token usage signals shallow work, not efficiency.
+- **Tool-call budget:** expect 20–60 tool calls. Under 12 tool calls has not traced enough.
+
+These are floors, not ceilings.
+
+### How to run
+
+Launch a **single fresh-context verification agent** (general-purpose Agent, NOT one of the review agents) with the prompt below. Do **not** hint at which findings you think are real — that biases it.
+
+> You are a senior code verification agent. Your job is to deeply verify review findings against the actual codebase AND to catch issues the review agents missed.
+>
+> **This is the most rigorous stage of a multi-agent review.** Upstream agents produced breadth; you produce depth. A superficial pass defeats the purpose. Take the time. The user wants a correct report, not a fast one.
+>
+> **Do NOT trust the review agents' conclusions** — verify everything by reading the actual code. Do NOT take file:line references at face value — confirm they still point to the claimed code.
 >
 > ## Findings to verify
 > [List each Critical and Important finding with: the claim, the file:line, and which agent reported it]
 >
-> ## For each finding, you must:
-> 1. Read the actual code at the referenced file and line
-> 2. Trace the execution path — what actually happens at runtime?
-> 3. Check if the issue is introduced by this PR or pre-existing
-> 4. For security claims: Can the attacker actually control the input? What is the realistic attack path?
-> 5. For bug claims: Can you construct a concrete scenario where this fails?
-> 6. Give a verdict: **CONFIRMED** (real, keep severity), **DOWNGRADED** (real but less severe than claimed), **DISMISSED** (false positive or purely theoretical)
+> ## Minimum per-finding work requirement (NON-NEGOTIABLE)
 >
-> ## Also check for issues the review agents missed
-> Read ALL changed files completely and look for:
-> - Bugs or edge cases not flagged
-> - Regressions from recent changes (check git log for context)
-> - Interaction effects between different changes in the PR
-> - MMKV keys, import changes, or dependency issues
+> For EVERY finding, you MUST complete ALL of these before returning a verdict:
 >
-> For any new finding, mark as **NEW** with severity and evidence.
+> 1. **Read ≥100 lines of context** around the claimed line (50 before, 50 after). If the function is longer, read the whole function plus at least 2 caller sites.
+> 2. **Trace ≥2 call levels in both directions:**
+>    - Callees: read the body of every function the claimed code calls
+>    - Callers: grep for every call site of the claimed function; read the precondition each establishes
+> 3. **Grep ≥3 queries per finding** — consumers of the flagged symbol, related patterns elsewhere in the diff, existing guards.
+> 4. **Check git history** — `git log --oneline -10 <file>` and `git log -p -S '<identifier>' -- <file>`. Is the behavior PR-introduced or pre-existing? Pre-existing issues get downgraded by one severity level.
+> 5. **Construct the concrete failure scenario** — step-by-step (user action → request → code path → failure). If you cannot construct a concrete, non-hypothetical scenario, the finding is likely DISMISSED.
+> 6. **Domain-specific checks:**
+>    - **Security:** Can the attacker actually control the input? Trace from HTTP/auth boundary to the vulnerable code. Are there guards between them?
+>    - **Races:** What are the real interleavings? Is there a lock, UNIQUE constraint, or framework guarantee (event loop, React batching) that prevents it?
+>    - **Performance:** Hot path or cold path? Realistic data size at 6 months / 1 year?
+>    - **State machines:** Read the transition table and enforcement points; trace a real end-to-end transition.
+> 7. **Verdict** — with TWO citations (the finding's file:line AND file:line evidence for the verdict):
+>    - **CONFIRMED** — real, keep severity. Include the concrete scenario.
+>    - **DOWNGRADED** — real but less severe. Explain precisely why (guard at X, pre-existing per git, cold path, etc.).
+>    - **DISMISSED** — false positive. Explain precisely what the agent got wrong, with citation to the thing they missed.
 >
-> Return a verdict table:
-> | # | Finding | Review Claim | Verdict | Evidence |
-> |---|---------|-------------|---------|----------|
+> A verdict without dual file:line citation is incomplete — go back and finish.
+>
+> ## Also: find what the agents MISSED (equally mandatory)
+>
+> Verification is half. Depth analysis is the other half. For every CONFIRMED Critical/Important finding and the top 2 most complex files in the diff, investigate:
+> - **Adjacent code paths** with the same bug pattern (if one call site is buggy, check all call sites)
+> - **Interaction effects** between this PR's changes (check the full diff)
+> - **Downstream effects** — what cascades if this fires?
+> - **Upstream root causes** — is there a structural cause that would fix multiple findings at once? This is the single highest-value output — hunt for it explicitly.
+> - **Concurrency patterns** in the diff — any claim-then-act, check-then-use, read-modify-write? Each is a potential race.
+>
+> Expect 1–3 NEW findings per review. Zero NEW findings is unusual; explicitly justify it if so ("diff is small and simple" / "findings were exhaustive").
+>
+> ## Output format (use exactly this structure)
+>
+> ### Work performed
+> - Files read in full: <N>
+> - Files read in part: <N>
+> - Grep queries: <N>
+> - Git log queries: <N>
+> - Tool calls total: <N>
+>
+> ### Verdict Table
+> | # | Finding | Review Claim | Verdict | Primary Evidence (file:line) | Verdict Evidence (file:line) |
+> |---|---------|-------------|---------|-----------------------------|------------------------------|
+>
+> ### New Findings
+> | # | Finding | Severity | File:Line | Concrete Scenario | Evidence |
+> |---|---------|----------|-----------|-------------------|----------|
+>
+> ### Dismissed Findings
+> - [finding] — [what the agent got wrong, with citation]
+>
+> ### Root Cause Analysis
+> If multiple findings share a root cause, name it. Otherwise state "No shared root cause across findings."
+>
+> ### Depth audit (confirm before returning)
+> - [ ] Read ≥100 lines context for every finding
+> - [ ] Traced callers and callees for every finding
+> - [ ] Ran ≥3 greps per finding
+> - [ ] Checked git history for every finding
+> - [ ] Concrete scenario for every CONFIRMED/DOWNGRADED
+> - [ ] Produced ≥1 NEW finding OR justified zero
+>
+> Any unchecked box → do not return, go finish the work.
 
-**Why this stage exists:** Review agents operate independently and tend to over-report. Each agent tries to find issues in its domain, creating pressure to report *something*. Security reviewers reason adversarially, producing theoretical attack chains. The verification agent has fresh context, reads actual code, and applies practical judgment — catching false positives before they waste developer time while also finding issues the specialists missed.
+**Why this stage exists:** Review agents operate independently and over-report. Each tries to find issues in its domain, creating pressure to report something. Security reviewers reason adversarially and produce theoretical attack chains. The verification agent has fresh context, reads actual code, and applies practical judgment — catching false positives before they waste developer time while also finding issues the specialists missed.
 
 **Processing verification results:**
 - **CONFIRMED** findings keep their severity in the final summary

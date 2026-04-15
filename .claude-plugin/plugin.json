@@ -1,6 +1,6 @@
 {
   "name": "mehmet-review",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pre-PR and periodic review commands — /full-review (8-agent PR review), /deep-review (codebase audit), /pattern-check (reuse/convention/pattern review with Serena+LSP fallback chain and learned-pattern memory), /audit, /deps-check, /ship, /pr. Works on Claude Code local and web (cloud). Tools missing on cloud degrade gracefully.",
   "author": {
     "name": "Mehmet Evans",

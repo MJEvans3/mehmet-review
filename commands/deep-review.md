@@ -8,6 +8,19 @@ argument-hint: "[--full] [--skip-deps] [--skip-security] [path-or-scope]"
 
 Periodic "catch everything" review that combines architecture, code quality, security, and dependency health into one orchestrated pass. This exists because incremental PR reviews miss cross-cutting concerns — design rot, accumulated tech debt, architectural drift, and dependency risks only become visible at the codebase level.
 
+## Execution contract (read before running)
+
+This command has four mandatory stages that execute in order:
+
+1. **Wave 1** — Independent scans (architecture, code-quality, semgrep, insecure-defaults, deps), run in parallel
+2. **Wave 2** — Multi-perspective review (diff-review + 8-agent parallel batch + hierarchical if available)
+3. **Wave 2.5** — **Fresh-context deep verification** ← **THIS IS NON-OPTIONAL** unless there are zero Critical/Important findings
+4. **Wave 3** — Synthesis + remediation plan
+
+**You MUST reach Wave 2.5 before synthesizing.** Do not skip it because "findings look solid," "time is running low," or "agents agreed." Every skipped verification pass ships false positives to the user. The Wave 2.5 agent is expected to take 8–20 minutes, consume 80k–200k tokens, and make 30–80 tool calls. Those are floors — treat lower numbers as a signal you cut corners, not as efficiency.
+
+If you find yourself about to write the Wave 3 synthesis report without having launched Wave 2.5, STOP and launch it first.
+
 ## Step 0: Detect Environment (MANDATORY)
 
 Read `~/.claude/cache/env-detect.json`:
@@ -115,60 +128,116 @@ If `/review:hierarchical` is available, run it. This deploys 4 specialist agents
 If the dotclaude review plugin is not installed, skip this step and note in the report:
 "Hierarchical multi-specialist review skipped — install via: `/plugin marketplace add FradSer/dotclaude` then `/plugin install review@frad-dotclaude`"
 
-## Wave 2.5: Deep Verification (fresh-context agent)
+## Wave 2.5: Deep Verification (fresh-context agent) — **MANDATORY**
 
-**Why this exists:** Wave 1 and Wave 2 agents operate independently and optimize for coverage (breadth). Each agent tries to find issues in its domain, creating pressure to report *something*. Security reviewers reason adversarially, producing theoretical attack chains. Architecture reviewers flag violations that may be intentional trade-offs. The verification agent has fresh context, reads actual code deeply, and applies practical judgment — catching false positives before they waste developer time while also finding issues the specialists missed by going deeper into specific code paths.
+**This stage is NOT optional.** Running `/deep-review` without this stage produces a report full of false positives and shallow claims. You are explicitly forbidden from skipping, compressing, or deferring this stage except in the single case defined below.
+
+**Why this exists:** Wave 1 and Wave 2 agents operate independently and optimize for coverage (breadth). Each agent tries to find issues in its domain, creating pressure to report *something*. Security reviewers reason adversarially, producing theoretical attack chains. Architecture reviewers flag violations that may be intentional trade-offs. Without a deep verification pass, you will present the user a report containing ~30-50% false positives and miss the root-cause insights that only come from tracing execution paths the specialists didn't follow.
 
 ### When to run
 
-After Wave 1 + Wave 2 complete, collect ALL findings rated Critical or Important across all agents. If there are **zero** Critical/Important findings, skip to Wave 3.
+After Wave 1 + Wave 2 complete, collect ALL findings rated Critical or Important across all agents. **You MUST launch the verification agent immediately after Wave 2.** The only permitted skip condition is: **zero Critical/Important findings exist** — in which case you still state explicitly in the report "Verification skipped: 0 Critical/Important findings".
+
+**Red flags that mean you're about to incorrectly skip this stage:**
+- "The findings look solid, no need to verify" — every pass says this; verify anyway
+- "Time is running low, I'll synthesize now" — the time was budgeted for this stage
+- "The user is waiting" — they're waiting for a reliable report, not a fast one
+- "Two agents agreed, must be real" — two agents agreeing can both be wrong; verify anyway
+- "I already read the code" — you read it through the agent's framing; fresh-context reading is different
+
+### Effort expectations
+
+This stage is **the single most expensive stage of the entire command** by design.
+
+- **Wall-clock budget:** plan for 8–20 minutes per run depending on finding count. If you complete verification in under 5 minutes with 5+ findings, you did not do the work — restart with deeper reading.
+- **Token budget:** expect 80k–200k tokens consumed by this single agent. Low token usage is a signal of shallow work, not efficiency.
+- **Tool-call budget:** expect 30–80 tool calls (Read, Grep, Bash for git log). A run with <15 tool calls has not traced enough.
+
+These are floors, not ceilings. Going deeper is correct.
 
 ### How to run
 
-Launch a **single fresh-context verification agent** (general-purpose Agent) with this prompt structure:
+Launch a **single fresh-context verification agent** (general-purpose Agent) with the prompt below. Do **not** tell the agent which findings you think are real or false positives — that biases it.
 
-> You are a senior code verification agent performing the deepest possible analysis. Your job is to verify every review finding against the actual codebase AND to find issues the review agents missed by tracing execution paths they didn't follow. Do NOT trust the review agents' conclusions — verify everything by reading the actual code.
+> You are a senior code verification agent performing the deepest possible analysis. Your job is to verify every review finding against the actual codebase AND to find issues the review agents missed by tracing execution paths they didn't follow.
+>
+> **This is the most rigorous stage of a multi-stage review.** Upstream agents produced breadth; you produce depth. A superficial pass defeats the entire purpose of this review. Take the time. The user wants a correct report, not a fast one.
+>
+> **Do NOT trust the review agents' conclusions** — verify everything by reading the actual code. Do NOT take file:line references at face value — confirm they still point to the claimed code.
 >
 > ## Findings to verify
 > [List each Critical and Important finding with: the claim, the file:line, which agent(s) reported it, and the multi-tool agreement count]
 >
-> ## For each finding, you MUST:
-> 1. **Read the actual code** at the referenced file and line — not just the line, but 50+ lines of surrounding context
-> 2. **Trace the execution path** — what actually happens at runtime? Follow function calls 2-3 levels deep. Check callers and callees.
-> 3. **Check all consumers** — if the finding claims "X will crash", grep for every consumer of X and verify whether they guard against the claimed condition
-> 4. **Check if pre-existing** — `git log --oneline -5 <file>` to see if the code was recently changed or has been stable
-> 5. **For security claims**: Can the attacker actually control the input? What is the realistic attack path? Trace from the HTTP boundary to the vulnerable code.
-> 6. **For race condition claims**: What are the actual interleavings? Is there a React batching or event loop guarantee that prevents the race?
-> 7. **For performance claims**: What is the actual data size at 1 month, 6 months, 1 year of usage? Is the O(n) claim on a hot path or a cold path?
-> 8. **Give a verdict**:
->    - **CONFIRMED** — real issue, keep severity. Provide the concrete scenario.
->    - **DOWNGRADED** — real but less severe than claimed. Explain why (e.g., guard exists, cold path only, pre-existing).
->    - **DISMISSED** — false positive or purely theoretical. Explain what the agents got wrong.
+> ## Minimum per-finding work requirement (NON-NEGOTIABLE)
 >
-> ## Then: find what the agents MISSED
-> This is equally important as verification. The review agents optimized for breadth — you optimize for depth. For each Critical/Important finding that was CONFIRMED, investigate the surrounding code for:
-> - **Interaction effects** between the finding and other recent changes (check git log for the file)
-> - **Adjacent code paths** that have the same bug pattern but weren't flagged
-> - **Downstream effects** — if this bug fires, what cascading failures happen?
-> - **Upstream causes** — is there a root cause that would fix multiple findings at once?
+> For EVERY finding in the list above, you must do ALL of the following. A finding without all of these completed is an unverified finding — do not include it in your verdict table, go back and do the work:
 >
-> For any new finding, mark as **NEW** with severity and evidence. New findings from depth analysis often have higher confidence than the original scan findings because you've traced the full execution path.
+> 1. **Read the actual code** at the referenced file — open a window of **at least 100 lines** around the claimed line (50 before, 50 after). If the function is longer, read the whole function plus both caller sites.
+> 2. **Trace the execution path at minimum 2 call levels deep** in BOTH directions:
+>    - **Callees:** for every function the claimed code calls, read that function's body
+>    - **Callers:** grep for every call site of the claimed function and read enough of each caller to know the pre-conditions they guarantee
+> 3. **Check all consumers** — if the finding claims "X will crash" / "X leaks" / "X is wrong", grep for every consumer of X (not just the flagged one). For each consumer, note whether it guards against the claimed failure mode. A minimum of **3 grep queries** per finding.
+> 4. **Check git history** — `git log --oneline -10 <file>` and `git log -p -S '<claimed identifier>' -- <file>` to see if the code was recently changed or has been stable. Was the flagged behavior deliberately introduced? Is it pre-existing and therefore not a PR regression?
+> 5. **Construct the concrete failure scenario** — describe the exact sequence of events (user action → HTTP request → function call → state → failure) that would make this finding fire. If you cannot construct a concrete scenario from the actual codebase (not a hypothetical), the finding is likely DISMISSED.
+> 6. **Domain-specific checks:**
+>    - **Security claims:** Can the attacker actually control the input? Trace from the HTTP/auth boundary to the vulnerable code. Is there middleware, validation, or an allowlist between them?
+>    - **Race conditions:** What are the actual thread/request interleavings? Is there a lock, UNIQUE constraint, optimistic lock, or framework guarantee (e.g., single-threaded event loop, React batching) that prevents the race?
+>    - **Performance claims:** What is the realistic data size at 1 month / 6 months / 1 year of production usage? Is this a hot path (per-request) or cold path (once per deploy)? Run a grep to find the call frequency.
+>    - **State machine / transition claims:** Read the state enum, the transition table/handlers, and the actual enforcement point. Trace a real transition path end-to-end.
+> 7. **Give a verdict** with concrete evidence:
+>    - **CONFIRMED** — real issue, keep severity. Provide the concrete failure scenario (step-by-step, not hypothetical).
+>    - **DOWNGRADED** — real but less severe than claimed. Explain precisely why (e.g., guard at file:line, cold path with 0.01%/yr frequency, pre-existing per git log, user cannot control input).
+>    - **DISMISSED** — false positive or purely theoretical. Explain precisely what the agent got wrong (e.g., "agent did not notice the `require` check at file:line that makes this unreachable").
 >
-> ## Output format
+> Every verdict cites **both** the finding's file:line AND at least one additional file:line proving your verdict (the guard, the git commit, the consumer's precondition, etc.). No verdict is valid without this second citation.
+>
+> ## Then: find what the agents MISSED (equally mandatory)
+>
+> Verification is half the job. Depth analysis is the other half. The review agents optimized for breadth — you optimize for depth. For each CONFIRMED Critical/Important finding, and for the top 2 most complex files in the diff, investigate:
+>
+> - **Interaction effects** between the finding and other recent changes (read `git log --oneline <file>` for context)
+> - **Adjacent code paths** with the same bug pattern — if one call site has the bug, grep for all call sites; if one state transition is wrong, check every transition in the enum
+> - **Downstream effects** — if this bug fires, what cascading failures happen? What does the caller do with the exception / bad return value?
+> - **Upstream causes** — is there a structural root cause (missing transaction envelope, missing validation layer, wrong dispatch order) that would fix multiple findings at once? This is the highest-value output of the whole review — explicitly hunt for it.
+> - **Concurrency patterns nearby** — any claim-then-act sequence, check-then-use sequence, read-modify-write sequence in the diff? Each is a potential race.
+>
+> Expect to produce 2–5 NEW findings per review. A review that produces zero NEW findings is unusual and should be explicitly explained ("diff is small and simple" / "findings were comprehensive").
+>
+> Mark new findings as **NEW** with severity and full evidence (same standard as verification citations). New findings from depth analysis should typically have **higher** confidence than the original scan findings because you traced the full execution path.
+>
+> ## Output format (use exactly this structure)
+>
+> ### Work performed
+> - Files read in full: <N>
+> - Files read in part: <N>
+> - Grep queries run: <N>
+> - Git log queries run: <N>
+> - Tool calls total: <N>
 >
 > ### Verdict Table
-> | # | Finding | Source Agent(s) | Claimed Severity | Verdict | Evidence |
-> |---|---------|----------------|-----------------|---------|----------|
+> | # | Finding | Source Agent(s) | Claimed Severity | Verdict | Primary Evidence (file:line) | Verdict Evidence (file:line) |
+> |---|---------|----------------|-----------------|---------|-----------------------------|------------------------------|
 >
 > ### New Findings (from depth analysis)
-> | # | Finding | Severity | File:Line | Evidence |
-> |---|---------|----------|-----------|----------|
+> | # | Finding | Severity | File:Line | Concrete Scenario | Evidence |
+> |---|---------|----------|-----------|-------------------|----------|
 >
-> ### Dismissed Findings (explain why)
-> - [finding] — [what the agent got wrong and why]
+> ### Dismissed Findings (explain precisely)
+> - [finding] — [what the agent got wrong, with citation to the thing they missed]
 >
 > ### Root Cause Analysis
-> If multiple findings share a root cause, note it here so the remediation plan can address the root rather than symptoms.
+> If multiple findings share a structural root cause, name it here and list which findings collapse into it. The remediation plan should fix the root, not the symptoms. If no such pattern exists, say so explicitly: "No shared root cause across findings."
+>
+> ### Depth audit
+> Confirm you met the minimum work requirement:
+> - [ ] Read ≥100 lines of context for every finding
+> - [ ] Traced callers and callees for every finding
+> - [ ] Ran ≥3 grep queries per finding
+> - [ ] Checked git history for every finding
+> - [ ] Constructed a concrete scenario for every CONFIRMED/DOWNGRADED finding
+> - [ ] Produced ≥2 NEW findings OR explicitly justified why zero was appropriate
+>
+> If any checkbox is unchecked, do not return yet — go back and finish. The user's time is worth more than your completion.
 
 ### Processing verification results
 
